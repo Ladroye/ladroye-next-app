@@ -1,0 +1,756 @@
+/ /src/// /src/lib/netty.ts
+import "server-only";
+
+type NettyProduct = Record<string, any>;
+
+function requiredEnv(name: string): string {
+  const v = process.env[name];
+  if (!v) throw new Error(`${name} manquante`);
+  return v;
+}
+
+function buildUrl(path: string, params: Record<string, string | number | undefined>) {
+  const base = requiredEnv("MODELO_BASE_URL").replace(/\/+$/, "");
+  const url = new URL(base + path);
+
+  // Netty uses api-key query param
+  url.searchParams.set("api-key", requiredEnv("MODELO_API_KEY"));
+
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined) continue;
+    url.searchParams.set(k, String(v));
+  }
+
+  return url.toString();
+}
+
+async function nettyFetch(path: string, params: Record<string, string | number | undefined>) {
+  const url = buildUrl(path, params);
+  const res = await fetch(url, {
+    cache: "no-store",
+    headers: { Accept: "application/json" },
+  });
+
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Netty HTTP ${res.status}: ${text.slice(0, 1200)}`);
+  }
+
+  return text ? JSON.parse(text) : null;
+}
+
+function toNumber(v: any): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function toStringSafe(v: any): string {
+  return typeof v === "string" ? v : "";
+}
+
+function normalizeImages(imagesPublic: any): string[] {
+  if (Array.isArray(imagesPublic)) {
+    return imagesPublic.filter((x) => typeof x === "string" && x.startsWith("http"));
+  }
+  return [];
+}
+
+// Robust "deleted" parsing (boolean / number / string)
+function isDeletedValue(v: any): boolean {
+  return v === true || v === 1 || v === "true" || v === "1";
+}
+
+export type Listing = {
+  ref: string;
+  title: string;
+  price: number;
+  fees: number;
+  city: string;
+  postal_code: string;
+  surface: number;
+  rooms: number;
+  bedrooms: number;
+  bathrooms: number;
+  shower_rooms: number;
+  heat: string;
+  price_m2: number;
+  address_public_display: string;
+  updated_at: string; // Netty: time_modified
+  created_at: string | null;
+  cover: string;
+  images: string[];
+  deleted: boolean;
+  _source: "netty";
+};
+
+function mapProductToListing(p: NettyProduct): Listing {
+  const images = normalizeImages(p.images_public);
+  return {
+    ref: toStringSafe(p.product_ref),
+    title: toStringSafe(p.title),
+    price: toNumber(p.price),
+    fees: toNumber(p.fees),
+    city: toStringSafe(p.city),
+    postal_code: toStringSafe(p.postal_code),
+    surface: toNumber(p.surface_living_space ?? p.surface),
+    rooms: toNumber(p.rooms),
+    bedrooms: toNumber(p.bedrooms),
+    bathrooms: toNumber(p.bathrooms),
+    shower_rooms: toNumber(p.shower_rooms),
+    heat: toStringSafe(p.heat),
+    price_m2: toNumber(p.price_m2),
+    address_public_display:
+      p.address_public_display === null || p.address_public_display === undefined
+        ? ""
+        : String(p.address_public_display),
+    updated_at: toStringSafe(p.time_modified),
+    created_at: null,
+    cover: images[0] ?? "",
+    images,
+    deleted: isDeletedValue(p.deleted),
+    _source: "netty",
+  };
+}
+
+/**
+ * LIST (cards)
+ * We request allowed fields only, then we filter deleted server-side
+ */
+export async function listNettyProducts(page: number, limit: number) {
+  const fields = [
+    "product_ref",
+    "title",
+    "price",
+    "fees",
+    "postal_code",
+    "city",
+    "rooms",
+    "bedrooms",
+    "surface_living_space",
+    "price_m2",
+    "address_public_display",
+    "time_modified",
+    "deleted",
+    "images_public",
+  ].join(",");
+
+  const offset = Math.max(0, (page - 1) * limit);
+
+  const json = await nettyFetch("/products", {
+    fields,
+    limit,
+    offset,
+    sort: "time_modified:desc",
+  });
+
+  const data: NettyProduct[] = Array.isArray(json?.data) ? json.data : [];
+  const count = typeof json?.count === "number" ? json.count : data.length;
+
+  // Filter deleted server-side (robust)
+  const filtered = data.filter((p) => !isDeletedValue(p?.deleted));
+
+  return {
+    total: count,
+    data: filtered.map(mapProductToListing),
+  };
+}
+
+/**
+ * DETAIL
+ * Return null when deleted to force 404 at API layer
+ */
+export async function getNettyProductByRef(ref: string) {
+  const fields = [
+    "product_ref",
+    "title",
+    "price",
+    "fees",
+    "postal_code",
+    "city",
+    "rooms",
+    "bedrooms",
+    "bathrooms",
+    "shower_rooms",
+    "surface_living_space",
+    "price_m2",
+    "heat",
+    "address_public_display",
+    "time_modified",
+    "deleted",
+    "images_public",
+    // Text fields (allowed). We'll decide later which one you display.
+    "advertising_label",
+    "details_listing",
+  ].join(",");
+
+  const json = await nettyFetch("/products", {
+    fields,
+    filters: `product_ref:equal:${ref}`,
+    limit: 1,
+    offset: 0,
+  });
+
+  const p: NettyProduct | undefined = Array.isArray(json?.data) ? json.data[0] : undefined;
+  if (!p) return null;
+
+  if (isDeletedValue(p.deleted)) return null;
+
+  // Attach description to the mapped object (we keep listing model clean)
+  const base = mapProductToListing(p);
+  return {
+    ...base,
+    description:
+      (typeof p.advertising_label === "string" && p.advertising_label) ||
+      (typeof p.details_listing === "string" && p.details_listing) ||
+      "",
+  };
+}/netty.ts
+import "server-only";
+
+type NettyProduct = Record<string, any>;
+
+function requiredEnv(name: string): string {
+  const v = process.env[name];
+  if (!v) throw new Error(`${name} manquante`);
+  return v;
+}
+
+function buildUrl(path: string, params: Record<string, string | number | undefined>) {
+  const base = requiredEnv("MODELO_BASE_URL").replace(/\/+$/, "");
+  const url = new URL(base + path);
+
+  // Netty uses api-key query param
+  url.searchParams.set("api-key", requiredEnv("MODELO_API_KEY"));
+
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined) continue;
+    url.searchParams.set(k, String(v));
+  }
+
+  return url.toString();
+}
+
+async function nettyFetch(path: string, params: Record<string, string | number | undefined>) {
+  const url = buildUrl(path, params);
+  const res = await fetch(url, {
+    cache: "no-store",
+    headers: { Accept: "application/json" },
+  });
+
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Netty HTTP ${res.status}: ${text.slice(0, 1200)}`);
+  }
+
+  return text ? JSON.parse(text) : null;
+}
+
+function toNumber(v: any): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function toStringSafe(v: any): string {
+  return typeof v === "string" ? v : "";
+}
+
+function normalizeImages(imagesPublic: any): string[] {
+  if (Array.isArray(imagesPublic)) {
+    return imagesPublic.filter((x) => typeof x === "string" && x.startsWith("http"));
+  }
+  return [];
+}
+
+// Robust "deleted" parsing (boolean / number / string)
+function isDeletedValue(v: any): boolean {
+  return v === true || v === 1 || v === "true" || v === "1";
+}
+
+export type Listing = {
+  ref: string;
+  title: string;
+  price: number;
+  fees: number;
+  city: string;
+  postal_code: string;
+  surface: number;
+  rooms: number;
+  bedrooms: number;
+  bathrooms: number;
+  shower_rooms: number;
+  heat: string;
+  price_m2: number;
+  address_public_display: string;
+  updated_at: string; // Netty: time_modified
+  created_at: string | null;
+  cover: string;
+  images: string[];
+  deleted: boolean;
+  _source: "netty";
+};
+
+function mapProductToListing(p: NettyProduct): Listing {
+  const images = normalizeImages(p.images_public);
+  return {
+    ref: toStringSafe(p.product_ref),
+    title: toStringSafe(p.title),
+    price: toNumber(p.price),
+    fees: toNumber(p.fees),
+    city: toStringSafe(p.city),
+    postal_code: toStringSafe(p.postal_code),
+    surface: toNumber(p.surface_living_space ?? p.surface),
+    rooms: toNumber(p.rooms),
+    bedrooms: toNumber(p.bedrooms),
+    bathrooms: toNumber(p.bathrooms),
+    shower_rooms: toNumber(p.shower_rooms),
+    heat: toStringSafe(p.heat),
+    price_m2: toNumber(p.price_m2),
+    address_public_display:
+      p.address_public_display === null || p.address_public_display === undefined
+        ? ""
+        : String(p.address_public_display),
+    updated_at: toStringSafe(p.time_modified),
+    created_at: null,
+    cover: images[0] ?? "",
+    images,
+    deleted: isDeletedValue(p.deleted),
+    _source: "netty",
+  };
+}
+
+/**
+ * LIST (cards)
+ * We request allowed fields only, then we filter deleted server-side
+ */
+export async function listNettyProducts(page: number, limit: number) {
+  const fields = [
+    "product_ref",
+    "title",
+    "price",
+    "fees",
+    "postal_code",
+    "city",
+    "rooms",
+    "bedrooms",
+    "surface_living_space",
+    "price_m2",
+    "address_public_display",
+    "time_modified",
+    "deleted",
+    "images_public",
+  ].join(",");
+
+  const offset = Math.max(0, (page - 1) * limit);
+
+  const json = await nettyFetch("/products", {
+    fields,
+    limit,
+    offset,
+    sort: "time_modified:desc",
+  });
+
+  const data: NettyProduct[] = Array.isArray(json?.data) ? json.data : [];
+  const count = typeof json?.count === "number" ? json.count : data.length;
+
+  // Filter deleted server-side (robust)
+  const filtered = data.filter((p) => !isDeletedValue(p?.deleted));
+
+  return {
+    total: count,
+    data: filtered.map(mapProductToListing),
+  };
+}
+
+/**
+ * DETAIL
+ * Return null when deleted to force 404 at API layer
+ */
+export async function getNettyProductByRef(ref: string) {
+  const fields = [
+    "product_ref",
+    "title",
+    "price",
+    "fees",
+    "postal_code",
+    "city",
+    "rooms",
+    "bedrooms",
+    "bathrooms",
+    "shower_rooms",
+    "surface_living_space",
+    "price_m2",
+    "heat",
+    "address_public_display",
+    "time_modified",
+    "deleted",
+    "images_public",
+    // Text fields (allowed). We'll decide later which one you display.
+    "advertising_label",
+    "details_listing",
+  ].join(",");
+
+  const json = await nettyFetch("/products", {
+    fields,
+    filters: `product_ref:equal:${ref}`,
+    limit: 1,
+    offset: 0,
+  });
+
+  const p: NettyProduct | undefined = Array.isArray(json?.data) ? json.data[0] : undefined;
+  if (!p) return null;
+
+  if (isDeletedValue(p.deleted)) return null;
+
+  // Attach description to the mapped object (we keep listing model clean)
+  const base = mapProductToListing(p);
+  return {
+    ...base,
+    description:
+      (typeof p.advertising_label === "string" && p.advertising_label) ||
+      (typeof p.details_listing === "string" && p.details_listing) ||
+      "",
+  };
+}// /src/lib/netty.ts
+import "server-only";
+
+type NettyProduct = Record<string, any>;
+
+function requiredEnv(name: string): string {
+  const v = process.env[name];
+  if (!v) throw new Error(`${name} manquante`);
+  return v;
+}
+
+function buildUrl(path: string, params: Record<string, string | number | undefined>) {
+  const base = requiredEnv("MODELO_BASE_URL").replace(/\/+$/, "");
+  const url = new URL(base + path);
+
+  // Netty uses api-key query param
+  url.searchParams.set("api-key", requiredEnv("MODELO_API_KEY"));
+
+  for (const [k, v] of Object.entries(params)) {
+    if (v === undefined) continue;
+    url.searchParams.set(k, String(v));
+  }
+
+  return url.toString();
+}
+
+async function nettyFetch(path: string, params: Record<string, string | number | undefined>) {
+  const url = buildUrl(path, params);
+  const res = await fetch(url, {
+    cache: "no-store",
+    headers: { Accept: "application/json" },
+  });
+
+  const text = await res.text();
+  if (!res.ok) {
+    throw new Error(`Netty HTTP ${res.status}: ${text.slice(0, 1200)}`);
+  }
+
+  return text ? JSON.parse(text) : null;
+}
+
+function toNumber(v: any): number {
+  const n = Number(v);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function toStringSafe(v: any): string {
+  return typeof v === "string" ? v : "";
+}
+
+function normalizeImages(imagesPublic: any): string[] {
+  if (Array.isArray(imagesPublic)) {
+    return imagesPublic.filter((x) => typeof x === "string" && x.startsWith("http"));
+  }
+  return [];
+}
+
+// Robust "deleted" parsing (boolean / number / string)
+function isDeletedValue(v: any): boolean {
+  return v === true || v === 1 || v === "true" || v === "1";
+}
+
+export type Listing = {
+  ref: string;
+  title: string;
+  price: number;
+  fees: number;
+  city: string;
+  postal_code: string;
+  surface: number;
+  rooms: number;
+  bedrooms: number;
+  bathrooms: number;
+  shower_rooms: number;
+  heat: string;
+  price_m2: number;
+  address_public_display: string;
+  updated_at: string; // Netty: time_modified
+  created_at: string | null;
+  cover: string;
+  images: string[];
+  deleted: boolean;
+  _source: "netty";
+};
+
+function mapProductToListing(p: NettyProduct): Listing {
+  const images = normalizeImages(p.images_public);
+  return {
+    ref: toStringSafe(p.product_ref),
+    title: toStringSafe(p.title),
+    price: toNumber(p.price),
+    fees: toNumber(p.fees),
+    city: toStringSafe(p.city),
+    postal_code: toStringSafe(p.postal_code),
+    surface: toNumber(p.surface_living_space ?? p.surface),
+    rooms: toNumber(p.rooms),
+    bedrooms: toNumber(p.bedrooms),
+    bathrooms: toNumber(p.bathrooms),
+    shower_rooms: toNumber(p.shower_rooms),
+    heat: toStringSafe(p.heat),
+    price_m2: toNumber(p.price_m2),
+    address_public_display:
+      p.address_public_display === null || p.address_public_display === undefined
+        ? ""
+        : String(p.address_public_display),
+    updated_at: toStringSafe(p.time_modified),
+    created_at: null,
+    cover: images[0] ?? "",
+    images,
+    deleted: isDeletedValue(p.deleted),
+    _source: "netty",
+  };
+}
+
+/**
+ * LIST (cards)
+ * We request allowed fields only, then we filter deleted server-side
+ */
+export async function listNettyProducts(page: number, limit: number) {
+  const fields = [
+    "product_ref",
+    "title",
+    "price",
+    "fees",
+    "postal_code",
+    "city",
+    "rooms",
+    "bedrooms",
+    "surface_living_space",
+    "price_m2",
+    "address_public_display",
+    "time_modified",
+    "deleted",
+    "images_public",
+  ].join(",");
+
+  const offset = Math.max(0, (page - 1) * limit);
+
+  const json = await nettyFetch("/products", {
+    fields,
+    limit,
+    offset,
+    sort: "time_modified:desc",
+  });
+
+  const data: NettyProduct[] = Array.isArray(json?.data) ? json.data : [];
+  const count = typeof json?.count === "number" ? json.count : data.length;
+
+  // Filter deleted server-side (robust)
+  const filtered = data.filter((p) => !isDeletedValue(p?.deleted));
+
+  return {
+    total: count,
+    data: filtered.map(mapProductToListing),
+  };
+}
+
+/**
+ * DETAIL
+ * Return null when deleted to force 404 at API layer
+ */
+export async function getNettyProductByRef(ref: string) {
+  const fields = [
+    "product_ref",
+    "title",
+    "price",
+    "fees",
+    "postal_code",
+    "city",
+    "rooms",
+    "bedrooms",
+    "bathrooms",
+    "shower_rooms",
+    "surface_living_space",
+    "price_m2",
+    "heat",
+    "address_public_display",
+    "time_modified",
+    "deleted",
+    "images_public",
+    // Text fields (allowed). We'll decide later which one you display.
+    "advertising_label",
+    "details_listing",
+  ].join(",");
+
+  const json = await nettyFetch("/products", {
+    fields,
+    filters: `product_ref:equal:${ref}`,
+    limit: 1,
+    offset: 0,
+  });
+
+  const p: NettyProduct | undefined = Array.isArray(json?.data) ? json.data[0] : undefined;
+  if (!p) return null;
+
+  if (isDeletedValue(p.deleted)) return null;
+
+  // Attach description to the mapped object (we keep listing model clean)
+  const base = mapProductToListing(p);
+  return {
+    ...base,
+    description:
+      (typeof p.advertising_label === "string" && p.advertising_label) ||
+      (typeof p.details_listing === "string" && p.details_listing) ||
+      "",
+  };
+}type NettyQuery = Record<string, string | number | boolean | undefined>;
+
+function joinBaseAndPath(base: string, path: string) {
+  const baseNorm = base.endsWith("/") ? base : base + "/";
+  const pathNorm = path.startsWith("/") ? path.slice(1) : path;
+  return new URL(pathNorm, baseNorm);
+}
+
+function buildUrl(path: string, query?: NettyQuery) {
+  const base = process.env.MODELO_BASE_URL;
+  const apiKey = process.env.MODELO_API_KEY;
+
+  if (!base) throw new Error("MODELO_BASE_URL manquante");
+  if (!apiKey) throw new Error("MODELO_API_KEY manquante");
+
+  const url = joinBaseAndPath(base, path);
+
+  // Netty utilise api-key en query (d'après Swagger)
+  url.searchParams.set("api-key", apiKey);
+
+  if (query) {
+    for (const [k, v] of Object.entries(query)) {
+      if (v === undefined) continue;
+      url.searchParams.set(k, String(v));
+    }
+  }
+
+  return url.toString();
+}
+
+export async function nettyGetJson<T>(path: string, query?: NettyQuery): Promise<T> {
+  const url = buildUrl(path, query);
+  const res = await fetch(url, {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+  });
+
+  if (!res.ok) {
+    const txt = await res.text().catch(() => "");
+    throw new Error(`Netty HTTP ${res.status}: ${txt.slice(0, 400)}`);
+  }
+
+  return res.json() as Promise<T>;
+}
+
+function toNumber(v: any): number | undefined {
+  if (v === null || v === undefined) return undefined;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function normalizeImages(p: any): string[] {
+  const raw =
+    p?.images_public ??
+    p?.images ??
+    p?.linked_image ??
+    p?.images_urls ??
+    [];
+
+  if (Array.isArray(raw)) return raw.filter(Boolean).map(String);
+
+  if (typeof raw === "string") {
+    return raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  return [];
+}
+
+function pickCover(images: string[], p: any): string {
+  const cover =
+    p?.cover ??
+    p?.cover_url ??
+    p?.linked_image ??
+    p?.image ??
+    "";
+
+  if (cover) return String(cover);
+  return images[0] || "";
+}
+
+export function mapNettyProductToListing(p: any) {
+  const images = normalizeImages(p);
+  const cover = pickCover(images, p);
+
+  const ref =
+    p?.product_ref_custom ??
+    p?.product_ref ??
+    p?.ref ??
+    "";
+
+  const title = p?.title ?? p?.commercial_name ?? p?.label ?? "";
+
+  const city = p?.city ?? p?.address_city ?? "";
+  const postal_code = p?.postal_code ?? p?.address_postal_code ?? "";
+
+  const surface =
+    toNumber(p?.surface) ??
+    toNumber(p?.surface_living_space) ??
+    toNumber(p?.surface_floor_space) ??
+    0;
+
+  const rooms = toNumber(p?.rooms) ?? 0;
+  const bedrooms = toNumber(p?.bedrooms) ?? 0;
+
+  const price =
+    toNumber(p?.price) ??
+    toNumber(p?.price_is_public ? p?.price : p?.price_estimated) ??
+    0;
+
+  const fees =
+    toNumber(p?.fees) ??
+    toNumber(p?.fees_buyer) ??
+    toNumber(p?.fees_paid_by_buyer) ??
+    0;
+
+  const updated_at = p?.time_modified ?? p?.updated_at ?? p?.modified_at ?? null;
+  const created_at = p?.time_created ?? p?.created_at ?? p?.created ?? null;
+
+  return {
+    ref: String(ref),
+    title: String(title),
+    price: price ?? 0,
+    fees: fees ?? 0,
+    city: String(city),
+    postal_code: String(postal_code),
+    cover,
+    images,
+    surface: surface ?? 0,
+    rooms: rooms ?? 0,
+    bedrooms: bedrooms ?? 0,
+    updated_at,
+    created_at,
+    _source: "netty",
+  };
+}
